@@ -28,7 +28,10 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import uuid
+from contextlib import contextmanager
 from typing import Annotated, Any, Dict, List, Optional
 
 from mcp.server.fastmcp import FastMCP
@@ -120,9 +123,41 @@ IDAT64_PATH = os.getenv(
     "IDAT64_PATH", r"F:\\tools\\analyze\\ida7.x\\idat64.exe")
 I64_CACHE_DIR = os.getenv("I64_CACHE_DIR", ".i64_cache")
 IDA_TIMEOUT = int(os.getenv("IDA_TIMEOUT", "120"))
-IDA_BUILD_TIMEOUT = int(os.getenv("IDA_BUILD_TIMEOUT", "1800"))
+IDA_BUILD_TIMEOUT = int(os.getenv("IDA_BUILD_TIMEOUT", "3600"))
 SHM_SIZE = int(os.getenv("IDA_SHM_SIZE", str(20 * 1024 * 1024)))
 LOG_LEVEL = os.getenv("IDA_LOG_LEVEL", "WARNING").strip().upper()
+
+# IDA 9.x enforces single-instance licensing; serialize all idat64 invocations
+# to prevent "Failed to initialize IDA as library (error code 4)" race conditions.
+# The thread lock only protects one MCP server process. The lock file protects
+# multiple MCP clients / server processes that all point at the same IDA install.
+_IDA_LOCK = threading.Lock()
+_IDA_LOCK_FILE = os.getenv(
+    "IDA_LOCK_FILE",
+    os.path.join(tempfile.gettempdir(), "ida_pro_mcp_plus_idat64.lock"),
+)
+_IDA_RETRY_MAX = int(os.getenv("IDA_RETRY_MAX", "3"))
+_IDA_RETRY_BASE_DELAY = float(os.getenv("IDA_RETRY_BASE_DELAY", "2.0"))
+
+# --- Background database build management ------------------------------------
+# Large binaries (e.g. AAA game executables) can take many minutes to fully
+# auto-analyze. Blocking the MCP tool call until analysis finishes exceeds the
+# client timeout, so the first build runs in a background thread and tools
+# return an "analyzing" status that the caller can poll/retry.
+_BUILD_STATE_LOCK = threading.Lock()
+_BUILD_STATES: Dict[str, Dict[str, Any]] = {}
+_BUILD_POLL_HINT = int(os.getenv("IDA_BUILD_POLL_HINT", "20"))
+
+# --- Background script job management ----------------------------------------
+# run_script spawns a background thread so the MCP call returns immediately.
+# Use script_result(job_id) to poll progress and retrieve output.
+_SCRIPT_JOB_LOCK = threading.Lock()
+_SCRIPT_JOBS: Dict[str, Dict[str, Any]] = {}  # job_id -> state dict
+
+
+class DatabaseNotReadyError(Exception):
+    """Raised when the IDA database for a binary is still being analyzed."""
+
 
 _UNPACKED_EXTS = (".id0", ".id1", ".id2", ".nam", ".til")
 
@@ -340,15 +375,7 @@ def _convert_packed_to_unpacked(i64_path: str) -> None:
         ]
         logging.info("Running IDAT (convert to unpacked): %s", " ".join(cmd))
         try:
-            result = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                timeout=IDA_BUILD_TIMEOUT,
-                shell=False,
-                text=True,
-            )
+            result = _run_ida_subprocess(cmd, IDA_BUILD_TIMEOUT)
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(
                 f"IDA database conversion timed out after {IDA_BUILD_TIMEOUT}s."
@@ -407,15 +434,7 @@ def _generate_unpacked_db(file_path: str) -> str:
         ]
         logging.info("Running IDAT (generate unpacked): %s", " ".join(cmd))
         try:
-            result = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                timeout=IDA_BUILD_TIMEOUT,
-                shell=False,
-                text=True,
-            )
+            result = _run_ida_subprocess(cmd, IDA_BUILD_TIMEOUT)
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(
                 f"IDA unpacked DB generation timed out after {IDA_BUILD_TIMEOUT}s. "
@@ -477,15 +496,7 @@ def _generate_i64(file_path: str, cache_path: str) -> str:
         logging.info("Running IDAT: %s", " ".join(cmd))
 
         try:
-            result = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                timeout=IDA_BUILD_TIMEOUT,
-                shell=False,
-                text=True,
-            )
+            result = _run_ida_subprocess(cmd, IDA_BUILD_TIMEOUT)
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(
                 f"IDA i64 generation timed out after {IDA_BUILD_TIMEOUT}s. "
@@ -508,7 +519,9 @@ def _generate_i64(file_path: str, cache_path: str) -> str:
     return cache_path
 
 
-def ensure_i64(file_path: str) -> str:
+def _build_database(file_path: str) -> str:
+    """Blocking database builder (runs full auto-analysis). Used by the
+    background build worker; never call directly from an MCP tool handler."""
     file_path = os.path.abspath(file_path)
     show_message("ensure_i64", f"Input: {file_path}")
 
@@ -582,6 +595,199 @@ def ensure_i64(file_path: str) -> str:
     return _generate_i64(file_path, cache_path)
 
 
+def _db_ready_path(file_path: str) -> Optional[str]:
+    """Return an existing on-disk database path, or None if a build is needed.
+
+    Performs only filesystem checks (no IDA invocation). Anything that requires
+    generating or converting a database returns None so the caller can schedule
+    a background build instead of blocking.
+    """
+    if _is_ida_database_path(file_path):
+        return file_path
+    if _keep_unpacked():
+        if _unpacked_db_exists(file_path):
+            return file_path
+        return None
+    for local_db in _local_db_candidates(file_path):
+        if os.path.exists(local_db):
+            return local_db
+    cache_path = _cache_i64_path(file_path)
+    if os.path.exists(cache_path):
+        return cache_path
+    return None
+
+
+def _background_build_worker(file_path: str) -> None:
+    """Run the blocking build and record the outcome in the state registry."""
+    try:
+        path = _build_database(file_path)
+        with _BUILD_STATE_LOCK:
+            started = _BUILD_STATES.get(file_path, {}).get("started_at", time.time())
+            _BUILD_STATES[file_path] = {
+                "status": "ready",
+                "db_path": path,
+                "started_at": started,
+                "finished_at": time.time(),
+                "error": None,
+            }
+        logging.info("Background DB build finished: %s", file_path)
+    except Exception as exc:  # noqa: BLE001 - record any failure for polling
+        with _BUILD_STATE_LOCK:
+            started = _BUILD_STATES.get(file_path, {}).get("started_at", time.time())
+            _BUILD_STATES[file_path] = {
+                "status": "failed",
+                "db_path": None,
+                "started_at": started,
+                "finished_at": time.time(),
+                "error": str(exc),
+            }
+        logging.error("Background DB build failed: %s: %s", file_path, exc, exc_info=True)
+
+
+def _schedule_build(file_path: str) -> Dict[str, Any]:
+    """Ensure a background build thread is running for *file_path*.
+
+    Returns a snapshot of the build state. A new build is started for fresh or
+    previously-failed entries; an in-progress build is left running.
+    """
+    with _BUILD_STATE_LOCK:
+        state = _BUILD_STATES.get(file_path)
+        if state and state["status"] == "building":
+            return dict(state)
+        _BUILD_STATES[file_path] = {
+            "status": "building",
+            "db_path": None,
+            "started_at": time.time(),
+            "finished_at": None,
+            "error": None,
+        }
+        snapshot = dict(_BUILD_STATES[file_path])
+
+    thread = threading.Thread(
+        target=_background_build_worker, args=(file_path,), daemon=True
+    )
+    thread.start()
+    return snapshot
+
+
+def _delete_database_files(file_path: str) -> List[str]:
+    """Delete all IDA database artifacts for a binary (unpacked + packed + cache).
+
+    Used to recover from a corrupted database. Never touches the binary itself.
+    Returns the list of removed paths.
+    """
+    removed: List[str] = []
+    if _is_ida_database_path(file_path):
+        return removed  # caller passed a DB directly; don't delete user input
+
+    candidates: List[str] = []
+    # Unpacked component files next to the binary.
+    candidates.extend(f"{file_path}{ext}" for ext in _UNPACKED_EXTS)
+    # Packed databases next to the binary.
+    candidates.extend(_local_db_candidates(file_path))
+    # Cached packed database + its unpacked siblings.
+    cache_path = _cache_i64_path(file_path)
+    candidates.append(cache_path)
+    cache_base = _strip_i64_ext(cache_path)
+    candidates.extend(f"{cache_base}{ext}" for ext in _UNPACKED_EXTS)
+
+    for path in dict.fromkeys(candidates):
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+                removed.append(path)
+            except OSError:
+                logging.warning("Failed to delete database file: %s", path)
+    return removed
+
+
+def get_database_status(file_path: str) -> Dict[str, Any]:
+    """Structured readiness status for a binary's IDA database (no blocking)."""
+    file_path = os.path.abspath(file_path)
+    if not os.path.exists(file_path):
+        return {"success": False, "status": "missing",
+                "error": f"Target file not found: {file_path}"}
+
+    ready = _db_ready_path(file_path)
+    if ready:
+        return {"success": True, "status": "ready", "db_path": ready,
+                "message": "Database is ready; analysis tools can run."}
+
+    with _BUILD_STATE_LOCK:
+        state = dict(_BUILD_STATES.get(file_path, {}))
+
+    if not state:
+        return {"success": True, "status": "not_started",
+                "message": "No database yet. Call prepare_database (or any "
+                           "analysis tool) to start building it."}
+
+    elapsed = int(time.time() - state["started_at"]) if state.get("started_at") else 0
+    status = state.get("status")
+    if status == "building":
+        return {"success": True, "status": "building", "elapsed_seconds": elapsed,
+                "retry_after_seconds": _BUILD_POLL_HINT,
+                "message": f"Database analysis in progress ({elapsed}s elapsed). "
+                           f"Retry in ~{_BUILD_POLL_HINT}s."}
+    if status == "failed":
+        return {"success": False, "status": "failed", "elapsed_seconds": elapsed,
+                "error": state.get("error"),
+                "message": "Database build failed. Calling prepare_database again "
+                           "will retry."}
+    # Stale "ready" recorded in registry but file missing on disk -> rebuild.
+    return {"success": True, "status": status or "unknown", "elapsed_seconds": elapsed}
+
+
+def ensure_i64(file_path: str) -> str:
+    """Return a ready database path, or raise DatabaseNotReadyError.
+
+    For large binaries the first analysis runs in a background thread so the
+    MCP call returns promptly instead of exceeding the client timeout. Callers
+    (MCP tools) catch the exception and surface its message; the AI then retries
+    the same tool after a short delay.
+    """
+    file_path = os.path.abspath(file_path)
+    if not os.path.exists(file_path):
+        raise FileNotFoundError(f"Target file not found: {file_path}")
+
+    ready = _db_ready_path(file_path)
+    if ready:
+        with _BUILD_STATE_LOCK:
+            state = _BUILD_STATES.get(file_path)
+            if state and state["status"] != "ready":
+                state["status"] = "ready"
+                state["db_path"] = ready
+        return ready
+
+    with _BUILD_STATE_LOCK:
+        state = _BUILD_STATES.get(file_path)
+        building = bool(state and state["status"] == "building")
+        failed = bool(state and state["status"] == "failed")
+        err = state.get("error") if state else None
+        started_at = state.get("started_at") if state else None
+
+    if failed:
+        _schedule_build(file_path)
+        raise DatabaseNotReadyError(
+            f"Previous database build failed ({err}). Restarted analysis; "
+            f"retry this tool in ~{_BUILD_POLL_HINT}s (use database_status to poll)."
+        )
+
+    if not building:
+        _schedule_build(file_path)
+        raise DatabaseNotReadyError(
+            f"Large binary detected: started background IDA analysis for "
+            f"'{os.path.basename(file_path)}'. First-time analysis can take "
+            f"several minutes. Retry this tool in ~{_BUILD_POLL_HINT}s "
+            f"(use database_status to poll progress)."
+        )
+
+    elapsed = int(time.time() - started_at) if started_at else 0
+    raise DatabaseNotReadyError(
+        f"IDA analysis still in progress ({elapsed}s elapsed). "
+        f"Retry this tool in ~{_BUILD_POLL_HINT}s (use database_status to poll)."
+    )
+
+
 def _create_shared_memory() -> str:
     shm_path = os.path.join(tempfile.gettempdir(),
                             f"ida_shm_{uuid.uuid4().hex}.bin")
@@ -619,21 +825,130 @@ def _format_process_error_output(stdout: str, stderr: str, lines: int = 20) -> s
     return "\n" + "\n\n".join(parts)
 
 
+@contextmanager
+def _cross_process_ida_lock():
+    """Serialize IDA subprocesses across MCP server processes.
+
+    IDA databases are not safe to open/save from multiple headless IDA
+    instances at once. A normal threading.Lock is not enough when multiple MCP
+    clients launch their own server process, so hold an OS-level lock while the
+    child idat64 process is alive.
+    """
+    lock_path = os.path.abspath(_IDA_LOCK_FILE)
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    handle = open(lock_path, "a+b")
+    try:
+        if handle.seek(0, os.SEEK_END) == 0:
+            handle.write(b"\0")
+            handle.flush()
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+def _is_ida_license_error(returncode: int, stdout: str, stderr: str) -> bool:
+    """Detect IDA license / concurrent-instance errors (exit code 4 on IDA 9.x)."""
+    if returncode == 4:
+        return True
+    combined = (stdout or "") + (stderr or "")
+    return "Failed to initialize IDA as library" in combined
+
+
+def _run_ida_subprocess(
+    cmd: List[str],
+    timeout: int,
+) -> subprocess.CompletedProcess:
+    """Run an IDA subprocess with process/global locks and retry on conflicts.
+
+    Serializes all idat64 invocations so only one runs at a time, even when
+    multiple MCP server processes are started by different clients. If a launch
+    still fails with a license error (e.g. user has IDA GUI open), retries up
+    to _IDA_RETRY_MAX times with exponential back-off.
+    """
+    for attempt in range(_IDA_RETRY_MAX + 1):
+        with _IDA_LOCK:
+            with _cross_process_ida_lock():
+                try:
+                    result = subprocess.run(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        stdin=subprocess.DEVNULL,
+                        timeout=timeout,
+                        shell=False,
+                        check=False,
+                        text=True,
+                    )
+                except subprocess.TimeoutExpired:
+                    raise
+
+            if not _is_ida_license_error(result.returncode, result.stdout, result.stderr):
+                return result
+
+        delay = _IDA_RETRY_BASE_DELAY * (2 ** attempt)
+        logging.warning(
+            "IDA license conflict (exit %d), retry %d/%d in %.1fs",
+            result.returncode, attempt + 1, _IDA_RETRY_MAX, delay,
+        )
+        time.sleep(delay)
+
+    details = _format_process_error_output(result.stdout, result.stderr)
+    raise RuntimeError(
+        f"IDA failed after {_IDA_RETRY_MAX + 1} attempts (exit code {result.returncode}, "
+        f"'Failed to initialize IDA as library'). Two common causes: (1) another IDA "
+        f"instance holds the license - close it; (2) the existing database is CORRUPTED "
+        f"(e.g. a previous save was interrupted) - delete the database files next to the "
+        f"binary (.i64, or unpacked .id0/.id1/.id2/.nam/.til) and let it regenerate, or "
+        f"call prepare_database again after removing them.{details}"
+    )
+
+
 def _run_ida_script(
     idb_path: str,
     script_content: str,
     shm_path: str,
     wait_for_auto_analysis: Optional[bool] = None,
+    writes_db: bool = False,
+    effective_timeout: int = 0,
 ) -> Dict[str, Any]:
-    """RUN ida script"""
+    """Run an IDA script against a database.
+
+    writes_db: True only for tools that mutate the database (patch, rename,
+    set_type, ...). Read-only tools MUST leave this False so the (potentially
+    huge) database is NOT re-saved on every call. Re-saving a multi-hundred-MB
+    unpacked DB on each read is slow and, if the save is interrupted (client
+    timeout / server restart), corrupts the database.
+
+    effective_timeout: override subprocess timeout in seconds; 0 means use
+    IDA_TIMEOUT global.
+    """
     if _should_skip_auto_wait(wait_for_auto_analysis):
         script_content = _rewrite_script_skip_auto_wait(script_content)
 
     unpacked = _keep_unpacked()
-    if unpacked:
-        # Persist analysis results so subsequent opens skip auto-analysis.
+    if unpacked and writes_db:
+        # Persist analysis results only when the tool actually changed the DB.
         # qexit(1) saves; with -P- the save is cheap (no packing).
         script_content = script_content.replace("idc.qexit(0)", "idc.qexit(1)")
+
+    timeout = effective_timeout if effective_timeout > 0 else IDA_TIMEOUT
 
     script_path = None
     try:
@@ -652,19 +967,10 @@ def _run_ida_script(
         cmd.extend([f'-S"{script_path}"', idb_path])
 
         try:
-            result = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                timeout=IDA_TIMEOUT,
-                shell=False,
-                check=False,
-                text=True,
-            )
+            result = _run_ida_subprocess(cmd, timeout)
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(
-                f"IDA subprocess timed out after {IDA_TIMEOUT}s. For binaries where "
+                f"IDA subprocess timed out after {timeout}s. For binaries where "
                 f"auto-analysis never finishes (e.g. heavy obfuscation), set environment "
                 f"variable IDA_SKIP_AUTO_WAIT=1, call list_strings with "
                 f"wait_for_auto_analysis=False, and/or use stop_auto_analysis to clear "
@@ -701,6 +1007,97 @@ def ping() -> str:
         logging.error("ping failed: %s", str(e), exc_info=True)
         error_result = {"success": False, "error": str(e)}
         return json.dumps(error_result, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def prepare_database(
+    file_path: Annotated[str, "Target binary file path"],
+    force_rebuild: Annotated[
+        bool,
+        "If true, delete any existing database files (.i64/.id0/.id1/.id2/.nam/.til "
+        "and cache) and rebuild from scratch. Use this to recover from a CORRUPTED "
+        "database (symptom: tools fail with exit code 4 / 'Failed to initialize IDA "
+        "as library').",
+    ] = False,
+) -> str:
+    """
+    Start (or check) background IDA auto-analysis for a binary.
+
+    Call this FIRST for large binaries (e.g. big game executables). It returns
+    immediately instead of blocking, kicking off analysis in the background.
+    Poll with database_status (or just retry analysis tools) until status is
+    'ready'. Once ready, all other tools run quickly.
+
+    If analysis tools start failing with exit code 4 ("Failed to initialize IDA
+    as library"), the database is likely corrupted: call this with
+    force_rebuild=True to delete and regenerate it.
+
+    Returns:
+        JSON with status: ready | building | failed | not_started, elapsed
+        seconds, and a recommended retry_after_seconds.
+    """
+    try:
+        logging.info(
+            "prepare_database called: file_path=%s force_rebuild=%s",
+            file_path, force_rebuild,
+        )
+        _setup_logging()
+        _ensure_paths()
+        abspath = os.path.abspath(file_path)
+        if not os.path.exists(abspath):
+            return json.dumps(
+                {"success": False, "status": "missing",
+                 "error": f"Target file not found: {abspath}"},
+                ensure_ascii=False, indent=2,
+            )
+        if force_rebuild:
+            with _BUILD_STATE_LOCK:
+                _BUILD_STATES.pop(abspath, None)
+            removed = _delete_database_files(abspath)
+            _schedule_build(abspath)
+            data = get_database_status(abspath)
+            data["rebuilt"] = True
+            data["removed_files"] = removed
+            return json.dumps(data, ensure_ascii=False, indent=2)
+        ready = _db_ready_path(abspath)
+        if ready:
+            return json.dumps(
+                {"success": True, "status": "ready", "db_path": ready,
+                 "message": "Database already analyzed; tools can run now."},
+                ensure_ascii=False, indent=2,
+            )
+        _schedule_build(abspath)
+        data = get_database_status(abspath)
+        return json.dumps(data, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logging.error("prepare_database failed: %s", str(e), exc_info=True)
+        return json.dumps({"success": False, "error": str(e)},
+                          ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def database_status(
+    file_path: Annotated[str, "Target binary file path"],
+) -> str:
+    """
+    Check whether a binary's IDA database is ready (non-blocking).
+
+    Use this to poll progress after prepare_database, or before issuing heavy
+    analysis tools on large binaries.
+
+    Returns:
+        JSON with status: ready | building | failed | not_started | missing,
+        elapsed_seconds, and retry_after_seconds while building.
+    """
+    try:
+        logging.info("database_status called: file_path=%s", file_path)
+        _setup_logging()
+        data = get_database_status(file_path)
+        return json.dumps(data, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logging.error("database_status failed: %s", str(e), exc_info=True)
+        return json.dumps({"success": False, "error": str(e)},
+                          ensure_ascii=False, indent=2)
 
 
 @mcp.tool()
@@ -1527,7 +1924,7 @@ def patch(
         idb_path = ensure_i64(os.path.abspath(file_path))
         shm_path = _create_shared_memory()
         script = script_patch(shm_path, patches)
-        data = _run_ida_script(idb_path, script, shm_path)
+        data = _run_ida_script(idb_path, script, shm_path, writes_db=True)
         logging.info("patch completed successfully")
         return json.dumps(data, ensure_ascii=False, indent=2)
     except Exception as e:
@@ -1561,7 +1958,7 @@ def put_int(
         idb_path = ensure_i64(os.path.abspath(file_path))
         shm_path = _create_shared_memory()
         script = script_put_int(shm_path, writes)
-        data = _run_ida_script(idb_path, script, shm_path)
+        data = _run_ida_script(idb_path, script, shm_path, writes_db=True)
         logging.info("put_int completed successfully")
         return json.dumps(data, ensure_ascii=False, indent=2)
     except Exception as e:
@@ -1594,7 +1991,7 @@ def set_comments(
         idb_path = ensure_i64(os.path.abspath(file_path))
         shm_path = _create_shared_memory()
         script = script_set_comments(shm_path, items)
-        data = _run_ida_script(idb_path, script, shm_path)
+        data = _run_ida_script(idb_path, script, shm_path, writes_db=True)
         return json.dumps(data, ensure_ascii=False, indent=2)
     except Exception as e:
         return json.dumps({"success": False, "error": str(e)}, indent=2)
@@ -1619,7 +2016,7 @@ def patch_asm(
         idb_path = ensure_i64(os.path.abspath(file_path))
         shm_path = _create_shared_memory()
         script = script_patch_asm(shm_path, items)
-        data = _run_ida_script(idb_path, script, shm_path)
+        data = _run_ida_script(idb_path, script, shm_path, writes_db=True)
         return json.dumps(data, ensure_ascii=False, indent=2)
     except Exception as e:
         return json.dumps({"success": False, "error": str(e)}, indent=2)
@@ -1677,7 +2074,7 @@ def rename(
         idb_path = ensure_i64(os.path.abspath(file_path))
         shm_path = _create_shared_memory()
         script = script_rename(shm_path, batch)
-        data = _run_ida_script(idb_path, script, shm_path)
+        data = _run_ida_script(idb_path, script, shm_path, writes_db=True)
         return json.dumps(data, ensure_ascii=False, indent=2)
     except Exception as e:
         return json.dumps({"success": False, "error": str(e)}, indent=2)
@@ -1721,7 +2118,7 @@ def declare_stack(
         addr_int = int(func_addr, 0)
         shm_path = _create_shared_memory()
         script = script_declare_stack(shm_path, addr_int, name, offset, type_str)
-        data = _run_ida_script(idb_path, script, shm_path)
+        data = _run_ida_script(idb_path, script, shm_path, writes_db=True)
         return json.dumps(data, ensure_ascii=False, indent=2)
     except Exception as e:
         return json.dumps({"success": False, "error": str(e)}, indent=2)
@@ -1740,7 +2137,7 @@ def delete_stack(
         addr_int = int(func_addr, 0)
         shm_path = _create_shared_memory()
         script = script_delete_stack(shm_path, addr_int, name)
-        data = _run_ida_script(idb_path, script, shm_path)
+        data = _run_ida_script(idb_path, script, shm_path, writes_db=True)
         return json.dumps(data, ensure_ascii=False, indent=2)
     except Exception as e:
         return json.dumps({"success": False, "error": str(e)}, indent=2)
@@ -1761,7 +2158,7 @@ def declare_type(
         idb_path = ensure_i64(os.path.abspath(file_path))
         shm_path = _create_shared_memory()
         script = script_declare_type(shm_path, decls)
-        data = _run_ida_script(idb_path, script, shm_path)
+        data = _run_ida_script(idb_path, script, shm_path, writes_db=True)
         return json.dumps(data, ensure_ascii=False, indent=2)
     except Exception as e:
         return json.dumps({"success": False, "error": str(e)}, indent=2)
@@ -1823,7 +2220,7 @@ def set_type(
         idb_path = ensure_i64(os.path.abspath(file_path))
         shm_path = _create_shared_memory()
         script = script_set_type(shm_path, items)
-        data = _run_ida_script(idb_path, script, shm_path)
+        data = _run_ida_script(idb_path, script, shm_path, writes_db=True)
         return json.dumps(data, ensure_ascii=False, indent=2)
     except Exception as e:
         return json.dumps({"success": False, "error": str(e)}, indent=2)
@@ -1839,6 +2236,257 @@ def infer_types(
     Not implemented yet; returns a JSON error. Use decompile_function, set_type, or declare_type instead.
     """
     return json.dumps({"success": False, "error": "infer_types not yet implemented"}, indent=2)
+
+
+def _run_script_worker(
+    job_id: str,
+    idb_path: str,
+    wrapper: str,
+    shm_path: str,
+    save_db: bool,
+    effective_timeout: int,
+) -> None:
+    """Background worker: runs the IDA script and stores result in _SCRIPT_JOBS."""
+    try:
+        data = _run_ida_script(
+            idb_path, wrapper, shm_path,
+            wait_for_auto_analysis=None,  # already embedded in wrapper
+            writes_db=save_db,
+            effective_timeout=effective_timeout,
+        )
+        with _SCRIPT_JOB_LOCK:
+            job = _SCRIPT_JOBS[job_id]
+            job["status"] = "done"
+            job["finished_at"] = time.time()
+            job["result"] = data
+    except Exception as exc:
+        with _SCRIPT_JOB_LOCK:
+            job = _SCRIPT_JOBS.get(job_id, {})
+            job["status"] = "failed"
+            job["finished_at"] = time.time()
+            job["result"] = {"success": False, "error": str(exc), "output": ""}
+            _SCRIPT_JOBS[job_id] = job
+        logging.error("run_script worker %s failed: %s", job_id, exc, exc_info=True)
+
+
+def _build_script_wrapper(
+    shm_path: str,
+    script_path: str,
+    save_db: bool,
+    wait_for_auto_analysis: Optional[bool],
+) -> str:
+    """Generate the IDA Python wrapper that captures stdout and runs the user script."""
+    exit_code = 1 if save_db else 0
+    auto_wait_line = (
+        "idaapi.auto_wait()"
+        if not _should_skip_auto_wait(wait_for_auto_analysis)
+        else "import ida_auto; ida_auto.enable_auto(False)"
+    )
+    max_output = SHM_SIZE - 4096
+    return f"""
+import sys
+import io
+import json
+import mmap
+import idaapi
+import idc
+
+SHARED_MEM_PATH = r"{shm_path}"
+USER_SCRIPT_PATH = r"{script_path}"
+
+{auto_wait_line}
+
+_buf = io.StringIO()
+_orig_stdout = sys.stdout
+sys.stdout = _buf
+
+_success = True
+_error = None
+try:
+    _ns = dict(globals())
+    with open(USER_SCRIPT_PATH, "r", encoding="utf-8") as _fh:
+        exec(compile(_fh.read(), USER_SCRIPT_PATH, "exec"), _ns)
+    if "main" in _ns and callable(_ns["main"]):
+        _ns["main"]()
+except Exception as _exc:
+    _success = False
+    _error = str(_exc)
+    import traceback
+    print("[run_script ERROR]", traceback.format_exc())
+finally:
+    sys.stdout = _orig_stdout
+
+_captured = _buf.getvalue()
+if len(_captured.encode("utf-8")) > {max_output}:
+    _captured = _captured[:{max_output}] + "\\n[... output truncated ...]"
+
+_result = {{"success": _success, "output": _captured, "error": _error}}
+with open(SHARED_MEM_PATH, "r+b") as _h:
+    with mmap.mmap(_h.fileno(), 0, access=mmap.ACCESS_WRITE) as _mm:
+        _mm.write(json.dumps(_result, ensure_ascii=False).encode("utf-8"))
+
+idc.qexit({exit_code})
+"""
+
+
+@mcp.tool()
+def run_script(
+    file_path: Annotated[str, "Target binary file path (same as other tools)"],
+    script_path: Annotated[str, "Absolute path to an existing IDA Python (.py) script on disk"],
+    save_db: Annotated[
+        bool,
+        "Save the database after the script finishes (default False). Set True only "
+        "for scripts that intentionally modify the database.",
+    ] = False,
+    timeout: Annotated[
+        int,
+        "IDA subprocess timeout in seconds (0 = IDA_TIMEOUT env default). Long-running "
+        "scripts (full-binary RTTI scans, etc.) may need 600-3600.",
+    ] = 0,
+    wait_for_auto_analysis: Annotated[
+        Optional[bool],
+        "None: use IDA_SKIP_AUTO_WAIT env. True: always wait. False: skip (faster for "
+        "already-analyzed databases).",
+    ] = None,
+) -> str:
+    """
+    Run an arbitrary IDA Python script against a binary's database, asynchronously.
+
+    The script runs inside a headless idat64 session. This call returns immediately
+    with a job_id; use script_result(job_id) to poll for completion and retrieve
+    the captured print() output. This avoids client-side timeouts on long scans
+    (RTTI recovery, full-binary analysis, etc.).
+
+    The script's top-level code runs in IDA's Python environment. If the script
+    defines main(), it is called automatically (handles the common
+    `if __name__ == '__main__': main()` guard pattern).
+
+    Args:
+        file_path:    Target binary (or .i64/.idb path)
+        script_path:  Path to the .py script to run
+        save_db:      Save the database after the script (default False)
+        timeout:      IDA subprocess timeout seconds (0 = default)
+        wait_for_auto_analysis: Override auto-analysis wait
+
+    Returns:
+        JSON with status 'running' and a job_id to pass to script_result.
+        If the database is not yet ready, returns status 'db_not_ready'.
+    """
+    try:
+        logging.info(
+            "run_script called: file_path=%s script_path=%s save_db=%s timeout=%d",
+            file_path, script_path, save_db, timeout,
+        )
+        _setup_logging()
+        _ensure_paths()
+
+        abs_script = os.path.abspath(script_path)
+        if not os.path.exists(abs_script):
+            return json.dumps(
+                {"success": False, "error": f"Script not found: {abs_script}"},
+                ensure_ascii=False, indent=2,
+            )
+
+        idb_path = ensure_i64(os.path.abspath(file_path))
+        shm_path = _create_shared_memory()
+        wrapper = _build_script_wrapper(shm_path, abs_script, save_db, wait_for_auto_analysis)
+        effective_timeout = timeout if timeout > 0 else IDA_TIMEOUT
+
+        job_id = uuid.uuid4().hex
+        with _SCRIPT_JOB_LOCK:
+            _SCRIPT_JOBS[job_id] = {
+                "status": "running",
+                "script_path": abs_script,
+                "file_path": os.path.abspath(file_path),
+                "started_at": time.time(),
+                "finished_at": None,
+                "result": None,
+            }
+
+        thread = threading.Thread(
+            target=_run_script_worker,
+            args=(job_id, idb_path, wrapper, shm_path, save_db, effective_timeout),
+            daemon=True,
+        )
+        thread.start()
+
+        return json.dumps(
+            {
+                "success": True,
+                "status": "running",
+                "job_id": job_id,
+                "script_path": abs_script,
+                "message": "Script is running in the background. "
+                           "Call script_result with this job_id to poll progress.",
+            },
+            ensure_ascii=False, indent=2,
+        )
+
+    except DatabaseNotReadyError as e:
+        return json.dumps(
+            {"success": False, "status": "db_not_ready", "error": str(e)},
+            ensure_ascii=False, indent=2,
+        )
+    except Exception as e:
+        logging.error("run_script failed: %s", str(e), exc_info=True)
+        return json.dumps({"success": False, "error": str(e)}, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def script_result(
+    job_id: Annotated[str, "Job ID returned by run_script"],
+) -> str:
+    """
+    Poll the result of a run_script job.
+
+    Returns status 'running' (with elapsed_seconds) while in progress, or
+    'done'/'failed' with the full captured output when finished.
+
+    Args:
+        job_id: The job_id from run_script's response
+
+    Returns:
+        JSON with status, elapsed_seconds, and (when done) output / error.
+    """
+    try:
+        with _SCRIPT_JOB_LOCK:
+            job = dict(_SCRIPT_JOBS.get(job_id, {}))
+
+        if not job:
+            return json.dumps(
+                {"success": False, "error": f"Unknown job_id: {job_id}"},
+                ensure_ascii=False, indent=2,
+            )
+
+        elapsed = int(time.time() - job["started_at"]) if job.get("started_at") else 0
+        status = job["status"]
+
+        if status == "running":
+            return json.dumps(
+                {
+                    "success": True,
+                    "status": "running",
+                    "elapsed_seconds": elapsed,
+                    "message": f"Script still running ({elapsed}s). Poll again shortly.",
+                },
+                ensure_ascii=False, indent=2,
+            )
+
+        result_data = job.get("result") or {}
+        return json.dumps(
+            {
+                "success": result_data.get("success", False),
+                "status": status,
+                "elapsed_seconds": elapsed,
+                "output": result_data.get("output", ""),
+                "error": result_data.get("error"),
+            },
+            ensure_ascii=False, indent=2,
+        )
+
+    except Exception as e:
+        logging.error("script_result failed: %s", str(e), exc_info=True)
+        return json.dumps({"success": False, "error": str(e)}, ensure_ascii=False, indent=2)
 
 
 def install_mcp_servers(ida_path: str, idat_path: str) -> int:
